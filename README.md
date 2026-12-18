@@ -119,6 +119,8 @@ Broan labels the pair **D+ / D-**, and Waveshare labels it **A / B**. **D+ is B,
 
 - **Data:** only D+/D-/GND go through the bridge. If your wall panel takes its power from the ERV,
   leave those power wires on the ERV and splice them straight through to the panel.
+- **Bath timers and other auxiliary controls** use the ERV's 12V / LED / OVR / Gnd terminals,
+  not the data pair. Leave them on the ERV. See the [FAQ](#faq).
 - **Termination:** with only two devices per channel and short runs, the bus works without
   termination resistors. If your panel run is long and you see frame errors, add a 120 Ω resistor
   across A and B at each end of that run.
@@ -287,6 +289,31 @@ CI runs the simulator and `esphome config` on the example YAML for every push.
 Maybe, and it would be simpler. It's untested. Everything seen on the bus says the ERV adopts a
 single controller at power-up and only serves that one, so a second address would most likely be
 ignored. If you test it, please open an issue with what you find.
+
+**Do Broan bathroom timers and dehumidistats work with the bridge?**
+It depends on whether the control is an *auxiliary* control or a *main* control. Broan's
+[wall controls spec sheet](https://www.broan-nutone.com/getmedia/a91b1616-4d06-449c-abfa-0c14add1aa99/Spec_Sheet_WallControls_En_Fr.pdf?ext=.pdf)
+lists them separately. Both kinds use a 4-wire cable, so the wire count doesn't tell you which
+one you have.
+
+| Control | Type | ERV terminals | With the bridge |
+|---|---|---|---|
+| [VBATHW](https://www.broan-nutone.com/getmedia/2d328a78-e6a7-44a3-9003-b1d699061e06/Installation-Guide-VBATHW.pdf?ext=.pdf) 20/40/60 min timer | Auxiliary | 12V, LED, OVR, Gnd | Works. Leave it on the ERV; the bridge never sees it. |
+| [VBATHDW](https://www.broan-nutone.com/getmedia/56dd743f-6733-40f1-af92-3bd262344507/Install-and-User-Guide_VBATHDW_En-Fr-Es-(1).pdf?ext=.pdf) dehumidistat + timer | Auxiliary | 12V, LED, OVR, Gnd | Works. Leave it on the ERV; the bridge never sees it. |
+| VBATHBTW Bluetooth timer | Auxiliary (wireless) | None. It pairs with the touchscreen main control. | Not wired, so not affected. |
+| [VTDEHUMW](https://www.broan-nutone.com/getmedia/6d8a63f9-d021-436f-be14-f15ee1358161/Installation-Guide-VTDEHUMW.pdf?ext=.pdf) dehumidistat control | **Main** | 12V, **D-, D+**, Gnd | A second main control on RS485. It can't be added next to your existing panel (see below). |
+
+- **Auxiliary controls** signal a boost by pulling the OVR line, not by sending RS485 messages.
+  - You can wire several of them in parallel. The LED wire keeps their lights in sync.
+  - While one is active, the ERV runs in override. The `broan` component reports the fan mode as
+    `ovr`.
+- **Main controls** talk RS485 on D+/D-, exactly like the wall panel.
+  - The ERV only serves one controller on the bus, so a second main control has the same conflict
+    this bridge exists to fix.
+  - A main control can *replace* the wall panel on CH2. The bridge learns the panel's address if you
+    leave out `panel_address`. That combination is untested.
+  - Running two panels at once would need the bridge to share the token between them. It doesn't
+    do that today.
 
 **Which ERV models work?**
 This was tested on one Broan ERV with its RS485 wall panel. It should work wherever
