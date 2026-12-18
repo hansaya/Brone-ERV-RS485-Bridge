@@ -1,0 +1,144 @@
+# Broan / VanEE ERV <-> wall panel RS485 man-in-the-middle bridge.
+# Example config for a Waveshare ESP32-S3-RS485-2CH. See README.md for wiring.
+#
+#   RS485 CH1 -> ERV terminal block   (ERV D+ -> B, D- -> A, GND -> GND)
+#   RS485 CH2 -> wall panel cable     (panel D+ -> B, D- -> A, GND -> GND)
+#
+# Power-cycle the ERV after wiring the bridge in: it only looks for a
+# controller at power-up.
+
+substitutions:
+  name: broan-erv-bridge
+  friendly_name: Broan ERV Bridge
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/nspitko/broan_erv_uart
+      ref: main
+    components: [ broan ]
+  - source: github://hansaya/Brone-ERV-RS485-Bridge@main
+    components: [ broan_bridge ]
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  # Logs over the USB-C port; both hardware UARTs are free for RS485.
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  encryption:
+    key: !secret broan_erv_bridge_api_key
+
+ota:
+  - platform: esphome
+    encryption: {}  # uses the api key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Broan-Erv-Bridge Fallback"
+    password: !secret broan_erv_bridge_ap_password
+
+captive_portal:
+
+uart:
+  - id: erv_bus             # RS485 CH1 -> ERV
+    tx_pin: GPIO17
+    rx_pin: GPIO18
+    flow_control_pin: GPIO21  # RS485_EN_1: the UART drives it in RS485 half-duplex mode
+    baud_rate: 38400
+    rx_buffer_size: 2048
+  - id: panel_bus           # RS485 CH2 -> wall panel
+    tx_pin: GPIO15
+    rx_pin: GPIO16
+    flow_control_pin: GPIO41  # RS485_EN_2
+    baud_rate: 38400
+    rx_buffer_size: 2048
+
+broan_bridge:
+  id: bridge
+  erv_uart_id: erv_bus
+  panel_uart_id: panel_bus
+  controller_uart:
+    id: broan_vuart
+  # Our wall panel answers as 0x12. Leave this out to learn the address
+  # from the panel's first frame instead.
+  panel_address: 0x12
+  # Set true to log every forwarded frame while commissioning.
+  log_frames: false
+
+# The nspitko component, unchanged, talking through the bridge.
+broan:
+  uart_id: broan_vuart
+
+select:
+  - platform: broan
+    fan_mode:
+      name: "Fan mode"
+
+number:
+  - platform: broan
+    fan_speed:
+      name: "Fan speed"
+    intermittent_period:
+      name: "Intermittent period"
+
+sensor:
+  - platform: broan
+    power:
+      name: Power draw
+    temperature:
+      name: Temperature
+    filter_life:
+      name: Remaining filter life
+    supply_fan_cfm:
+      name: "Supply fan CFM"
+    exhaust_fan_cfm:
+      name: "Exhaust fan CFM"
+    supply_fan_rpm:
+      name: "Supply fan RPM"
+    exhaust_fan_rpm:
+      name: "Exhaust fan RPM"
+  - platform: broan_bridge
+    erv_frames:
+      name: "Bridge ERV frames"
+    panel_frames:
+      name: "Bridge panel frames"
+    controller_frames:
+      name: "Bridge controller frames"
+    errors:
+      name: "Bridge frame errors"
+    erv_errors:
+      name: "Bridge ERV-side frame errors"
+    panel_errors:
+      name: "Bridge panel-side frame errors"
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+
+binary_sensor:
+  - platform: broan_bridge
+    panel_connected:
+      name: "Wall panel connected"
+
+button:
+  - platform: broan
+    filter_reset:
+      name: Filter reset
+  - platform: restart
+    name: Restart

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  simulator:
+    name: Bridge simulator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run
+        run: |
+          g++ -std=c++20 -Wall -Itests/stub -Icomponents/broan_bridge \
+            tests/sim.cpp components/broan_bridge/broan_bridge.cpp -o tests/sim
+          ./tests/sim
+
+  esphome-config:
+    name: Validate example config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install esphome
+      - name: Use this checkout instead of the published component
+        run: |
+          sed -i 's|- source: github://hansaya/Brone-ERV-RS485-Bridge@main|- source: { type: local, path: components }|' broan-erv-bridge.yaml
+          grep -q 'type: local' broan-erv-bridge.yaml
+      - name: Dummy secrets
+        run: |
+          cat > secrets.yaml <<YAML
+          wifi_ssid: ci
+          wifi_password: ci-password
+          broan_erv_bridge_api_key: "$(python3 -c 'import base64,os;print(base64.b64encode(os.urandom(32)).decode())')"
+          broan_erv_bridge_ap_password: ci-password
+          YAML
+      - run: esphome config broan-erv-bridge.yaml
