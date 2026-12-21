@@ -237,7 +237,9 @@ sequenceDiagram
         BR->>PN: synthesized 04 grant
         PN->>BR: 05 ack (dropped: the ERV already has one)
     else panel's turn
-        BR->>PN: grant (forwarded)
+        BR->>ERV: 05 ack
+        BR->>PN: 04 grant
+        PN->>BR: 05 ack (dropped)
     end
     PN->>BR: reads / writes
     BR->>ERV: forwarded
@@ -249,8 +251,11 @@ sequenceDiagram
 
 - **Whole frames:** the bridge parses and forwards complete frames, never single bytes, so the two
   sides can't interleave mid-frame.
-- **Panel loss:** if the panel misses 3 grants in a row (60 ms each), the bridge marks it offline
-  and the controller takes over its slot. When the panel speaks again, it gets its turns back.
+- **Slow panel:** the bridge accepts the ERV's token right away and gives the panel up to 250 ms to
+  take its turn. The VTTOUCHW touchscreen can be slow to answer while it redraws.
+- **Panel loss:** after 10 missed turns in a row the bridge marks the panel offline and the
+  controller has the ERV to itself. The panel only talks when it is handed the token, so the bridge
+  keeps offering it a turn every 2 seconds, and it rejoins as soon as it answers.
 - **Startup:** for the first `panel_timeout`, everything passes through, so the panel can answer
   the ERV's discovery ping.
 
@@ -269,12 +274,16 @@ sequenceDiagram
 - **Debugging the raw bus.** `uart: debug:` on a busy channel can starve the ESP32-S3's API
   connection. Use it briefly, and on one channel at a time.
 
+- **Panel buttons do nothing.** Check *Wall panel connected*. While it is on, every setting the
+  panel sends shows up in the device log as `Panel writes 40 ...`.
+
 ## Tests
 
 [`tests/sim.cpp`](tests/sim.cpp) compiles the real `broan_bridge.cpp` against small ESPHome
 stubs. It runs the bridge against a simulated ERV, wall panel and controller, with bytes
 delivered at line rate and main-loop stalls of up to 25 ms. The scenarios are panel present, no
-panel, and panel unplugged mid-run, each with the panel at `0x11` and at `0x12`.
+panel, panel unplugged mid-run, a panel that is slow to answer, and a panel that goes quiet and
+comes back, each with the panel at `0x11` and at `0x12`.
 
 ```bash
 g++ -std=c++20 -Itests/stub -Icomponents/broan_bridge \
@@ -327,6 +336,9 @@ No. The bridge passes the panel's traffic through on its own. Home Assistant jus
 
 - [nspitko/broan_erv_uart](https://github.com/nspitko/broan_erv_uart) is the ESPHome component
   for Broan ERVs that this bridge wraps. All the HA entities come from it.
+- [mahmoudhamadeh/vanee-erv-proxy](https://github.com/mahmoudhamadeh/vanee-erv-proxy) is another
+  take on the same problem for the VTTOUCHW touchscreen. Its protocol notes supplied the panel
+  timings used here.
 - [ESPHome external components](https://esphome.io/components/external_components/) explains how
   `github://` sources work.
 - [ESPHome UART bus](https://esphome.io/components/uart/) covers `flow_control_pin` (RS485

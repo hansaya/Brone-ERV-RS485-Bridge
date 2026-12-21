@@ -73,7 +73,7 @@ struct FakeERV {
       if (g_now >= next_ping) { put(w.line, mk(0x01, 0x10, PINGP)); next_ping = g_now + 200; }
       return;
     }
-    if (token_out && g_now - token_since > 100) { timeouts++; token_out = false; next_grant = g_now + 20; }
+    if (token_out && g_now - token_since > (acked ? 1000u : 100u)) { timeouts++; token_out = false; next_grant = g_now + 20; }
     if (!token_out && g_now >= next_grant) {
       put(w.line, mk(adopted, 0x10, {0x04})); token_out = true; acked = false; token_since = g_now; grants++;
     }
@@ -82,6 +82,9 @@ struct FakeERV {
 
 // Device behind a link: the wall panel on its wire, or the broan controller on the virtual UART.
 static uint8_t g_big_reader = 0;
+static uint32_t g_panel_max_delay = 0;  // the real touchscreen answers grants late while it redraws
+static uint32_t rnd();
+static int g_talked_over = 0;  // the bridge started sending while the panel was still sending
 struct FakeClient {
   const char *name; uint8_t addr; bool answers_broadcast_ping;
   uint32_t read_every_ms;
@@ -89,9 +92,15 @@ struct FakeClient {
   uint32_t last_read = 0, wait_since = 0, last_token = 0;
   int grants = 0, replies = 0, reply_timeouts = 0, stray = 0;
   Reader r;
+  uint32_t busy_until = 0;
   // in: bytes from bridge; out: bytes to bridge
   void step(std::deque<uint8_t> &in, std::deque<uint8_t> &out) {
     if (!connected) { in.clear(); return; }
+    if (g_now < busy_until) return;
+    if (g_panel_max_delay && addr == g_big_reader && read_every_ms == 300 && !in.empty() && !busy_until && rnd() % 5 == 0) {
+      busy_until = g_now + rnd() % g_panel_max_delay; return;
+    }
+    busy_until = 0;
     Frame f;
     while (r.next(in, f)) {
       if (f.type() == 0x02 && (f.target == 0x01 || f.target == addr) && answers_broadcast_ping) {
@@ -126,9 +135,12 @@ static uint32_t g_max_stall = 1, g_next_loop = 0, g_rng = 12345;
 static uint32_t rnd() { g_rng = g_rng * 1103515245 + 12345; return (g_rng >> 16) & 0x7fff; }
 struct Result { uint32_t erv_errs = 0, panel_errs = 0; FakeERV erv; FakeClient panel{"panel", g_panel_addr, true, 300}; FakeClient ctl{"controller", 0x12, true, 250}; int warnings; };
 
+static uint32_t g_replug_at = 0;  // panel answers again from this time on (0 = never)
+static int g_grants_at_replug = 0;
+static size_t g_prev_tx = 0;
 static void run(const char *title, bool panel_present, uint32_t unplug_at, uint32_t total_ms, Result &R) {
   printf("\n=== %s ===\n", title);
-  g_now = 1; g_warnings = 0; g_next_loop = 0;
+  g_now = 1; g_warnings = 0; g_next_loop = 0; g_prev_tx = 0; g_talked_over = 0;
   Wire erv_w, panel_w;
   VirtualUART vu;
   BroanBridge b;
@@ -138,9 +150,13 @@ static void run(const char *title, bool panel_present, uint32_t unplug_at, uint3
   std::deque<uint8_t> ctl_out;
   for (; g_now < total_ms; g_now++) {
     if (unplug_at && g_now == unplug_at) { R.panel.connected = false; printf("  -- panel unplugged at %u ms\n", g_now); }
+    if (g_replug_at && g_now == g_replug_at) { R.panel.connected = true; g_grants_at_replug = R.panel.grants; printf("  -- panel answering again at %u ms\n", g_now); }
     R.erv.step(erv_w);                       // ERV reads bridge->erv, writes erv_w.rx
     // the panel's wire: bridge writes panel_w.tx, panel answers into panel_w.rx
+    size_t from_bridge = panel_w.tx.size();
+    if (from_bridge > g_prev_tx && !panel_w.line.empty()) g_talked_over++;
     R.panel.step(panel_w.tx, panel_w.line);
+    g_prev_tx = panel_w.tx.size();
     erv_w.tick(); panel_w.tick();
     if (g_now < g_next_loop) continue;
     g_next_loop = g_now + 1 + rnd() % g_max_stall;
@@ -184,8 +200,29 @@ int main(int argc, char **argv) {
 
   { Result R; run("panel unplugged at 30 s", true, 30000, 90000, R);
     check(R.erv.adopted == pa, "ERV stays on the panel's address");
-    check(R.erv.timeouts <= 3 && R.erv.foreign == 0 && R.erv.unexpected == 0, "ERV misses at most the 3 detection grants");
-    check(R.ctl.replies > 300 && R.ctl.reply_timeouts == 0, "controller keeps working after the unplug"); }
+    check(R.erv.timeouts <= 1 && R.erv.foreign == 0 && R.erv.unexpected == 0, "ERV loses at most the turn the panel left in");
+    check(R.ctl.replies > 280 && R.ctl.reply_timeouts == 0, "controller keeps working after the unplug"); }
+
+  { Result R; g_panel_max_delay = 220; run("panel often takes up to 220 ms to answer", true, 0, 120000, R); g_panel_max_delay = 0;
+    printf("  bridge talked over the panel: %d\n", g_talked_over);
+    check(R.warnings == 0, "a slow panel is never declared gone");
+    check(R.panel.replies > 200 && R.panel.reply_timeouts <= 2, "slow panel gets its replies");
+    check(g_talked_over <= 2, "bridge does not talk over a late answer");
+    check(R.erv.foreign == 0 && R.erv.unexpected == 0 && R.erv.dup_acks == 0, "ERV sees one clean client");
+    check(R.ctl.replies > 250 && R.ctl.reply_timeouts == 0, "controller keeps working"); }
+
+  // A panel only talks when it is handed the token, so the bridge has to keep offering it one.
+  for (uint32_t gap : {400u, 40000u}) {
+    Result R; g_replug_at = 30000 + gap;
+    run(gap < 1000 ? "panel stalls for 0.4 s" : "panel silent for 40 s, then back", true, 30000, 120000, R);
+    g_replug_at = 0;
+    int back = R.panel.grants - g_grants_at_replug;
+    printf("  panel grants after coming back: %d\n", back);
+    check(back > 500, "panel gets its turns back");
+    check(R.panel.reply_timeouts <= 1 && R.panel.stray <= 1, "panel gets its replies after coming back");
+    check(R.erv.foreign == 0 && R.erv.unexpected == 0 && R.erv.dup_acks == 0, "ERV sees one clean client");
+    check(R.ctl.replies > 350 && R.ctl.reply_timeouts == 0, "controller keeps working throughout");
+  }
   }
 
   printf("\n%s (%d failure(s))\n", fails ? "FAILED" : "ALL PASSED", fails);

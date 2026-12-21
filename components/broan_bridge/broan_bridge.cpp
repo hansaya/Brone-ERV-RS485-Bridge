@@ -188,26 +188,13 @@ void BroanBridge::loop() {
     if (this->panel_online_(now)) {
       this->hand_token_to_panel_();
     } else {
-      Frame release;
-      release.target = this->erv_address_;
-      release.sender = this->client_address_();
-      release.payload = {MSG_TOKEN};
-      this->send_(this->erv_uart_, release, "bridge->erv");
       this->owner_ = Owner::NONE;
+      this->release_token_();
     }
   }
 
-  // A panel that stops answering grants is gone; do not leave the ERV waiting out panel_timeout.
-  if (this->owner_ == Owner::PANEL && !this->panel_answered_grant_ && now - this->owner_since_ms_ > PANEL_GRANT_ACK_MS) {
-    this->panel_answered_grant_ = true;
-    this->owner_ = Owner::NONE;
-    this->drop_next_panel_ack_ = false;
-    if (++this->panel_missed_grants_ >= PANEL_MAX_MISSED_GRANTS) {
-      ESP_LOGW(TAG, "Panel missed %u bus token grants in a row; treating it as disconnected", this->panel_missed_grants_);
-      this->panel_missed_grants_ = 0;
-      this->panel_last_seen_ms_ = now - this->panel_timeout_ms_ - 1;
-    }
-  }
+  if (this->owner_ == Owner::PANEL && !this->panel_answered_grant_ && now - this->owner_since_ms_ > PANEL_GRANT_ACK_MS)
+    this->panel_missed_grant_(now);
 
   bool online = this->panel_online_(now);
   if (online != this->last_panel_online_) {
@@ -215,7 +202,7 @@ void BroanBridge::loop() {
     if (online) {
       ESP_LOGI(TAG, "Panel 0x%02X is on the bus; sharing the ERV with it", this->panel_address_);
     } else {
-      ESP_LOGW(TAG, "Panel silent for %" PRIu32 " ms; controller now answers the ERV alone", this->panel_timeout_ms_);
+      ESP_LOGW(TAG, "Panel is not answering; controller now answers the ERV alone and keeps offering the panel a turn");
     }
 #ifdef USE_BINARY_SENSOR
     if (this->panel_connected_sensor_ != nullptr)
@@ -287,10 +274,34 @@ void BroanBridge::to_controller_(Frame f) {
   this->controller_uart_->push_rx(bytes);
 }
 
+void BroanBridge::panel_missed_grant_(uint32_t now) {
+  this->panel_answered_grant_ = true;
+  this->owner_ = Owner::NONE;
+  if (this->drop_next_panel_ack_) {
+    // This grant came from the bridge: the ERV still thinks its client has the token, so give it back.
+    this->drop_next_panel_ack_ = false;
+    this->release_token_();
+  }
+  if (this->panel_online_(now) && ++this->panel_missed_grants_ >= PANEL_MAX_MISSED_GRANTS) {
+    ESP_LOGW(TAG, "Panel missed %u bus token grants in a row; treating it as disconnected", this->panel_missed_grants_);
+    this->panel_missed_grants_ = 0;
+    this->panel_last_seen_ms_ = now - this->panel_timeout_ms_ - 1;
+  }
+}
+
+void BroanBridge::release_token_() {
+  this->drop_next_erv_ack_ = true;  // the panel did not send this release, so the ERV's ack is not for it
+  Frame release;
+  release.target = this->erv_address_;
+  release.sender = this->client_address_();
+  release.payload = {MSG_TOKEN};
+  this->send_(this->erv_uart_, release, "bridge->erv");
+}
+
 void BroanBridge::hand_token_to_panel_() {
   this->owner_ = Owner::PANEL;
   this->owner_since_ms_ = millis();
-  // The ERV already got a token ack from the controller; the panel's would be a second one.
+  // The ERV already got a token ack from the controller or the bridge; the panel's would be a second one.
   this->drop_next_panel_ack_ = true;
   this->panel_answered_grant_ = false;
 
@@ -316,6 +327,8 @@ void BroanBridge::handle_erv_frame_(const Frame &f) {
   bool ping = f.type() == MSG_PING && (f.target == PING_ADDRESS || f.target == client);
   // Not for the shared client, or no controller yet (startup grace): pass through untouched.
   if ((f.target != client && !ping) || f.sender != this->erv_address_ || (!online && !alone)) {
+    if (f.target == client && f.sender == this->erv_address_ && f.type() == MSG_TOKEN)
+      this->owner_ = Owner::PANEL;
     this->send_(this->panel_uart_, f, "erv->panel");
     return;
   }
@@ -324,14 +337,25 @@ void BroanBridge::handle_erv_frame_(const Frame &f) {
     case MSG_TOKEN: {
       this->grant_count_++;
       bool controller_turn = this->controller_every_ != 0 && this->grant_count_ % this->controller_every_ == 0;
+      this->drop_next_erv_ack_ = false;
+      if (this->owner_ == Owner::PANEL && !this->panel_answered_grant_) {
+        // The ERV gave up on the panel first. Its late answer may be on the wire: do not talk over it.
+        this->drop_next_panel_ack_ = false;
+        this->panel_missed_grant_(now);
+        controller_turn = true;
+      }
       this->owner_since_ms_ = now;
       if (alone || controller_turn) {
         this->owner_ = Owner::CONTROLLER;
         this->to_controller_(f);
       } else {
-        this->owner_ = Owner::PANEL;
-        this->panel_answered_grant_ = false;
-        this->send_(this->panel_uart_, f, "erv->panel");
+        // Ack for the panel, which may be slow to, so the ERV does not give up and grant again meanwhile.
+        Frame ack;
+        ack.target = this->erv_address_;
+        ack.sender = client;
+        ack.payload = {MSG_TOKEN_ACK};
+        this->send_(this->erv_uart_, ack, "bridge->erv");
+        this->hand_token_to_panel_();
       }
       return;
     }
@@ -345,6 +369,10 @@ void BroanBridge::handle_erv_frame_(const Frame &f) {
       }
       return;
     default:
+      if (f.type() == MSG_TOKEN_ACK && this->drop_next_erv_ack_) {
+        this->drop_next_erv_ack_ = false;
+        return;
+      }
       // Replies (0x21 read, 0x41 write, 0x05 token ack) go to whoever holds the token.
       if (this->owner_ == Owner::CONTROLLER || alone) {
         this->to_controller_(f);
@@ -375,18 +403,22 @@ void BroanBridge::handle_panel_frame_(const Frame &f) {
   this->panel_missed_grants_ = 0;
 
   uint8_t type = f.type();
+  // Button presses and settings; the 4-byte one is the 10 s heartbeat.
+  if (type == MSG_WRITE && f.payload.size() > 4)
+    ESP_LOGD(TAG, "Panel writes %s", hex_(f.payload).c_str());
   if (this->drop_next_panel_ack_) {
     this->drop_next_panel_ack_ = false;
     if (type == MSG_TOKEN_ACK) {
       if (this->log_frames_)
-        ESP_LOGD(TAG, "panel token ack dropped (already acked by controller)");
+        ESP_LOGD(TAG, "panel token ack dropped (already acked)");
       return;
     }
   }
 
-  if (this->owner_ == Owner::CONTROLLER && type != MSG_PONG) {
-    // The panel talks out of turn while the controller has the token: hold it until the panel's turn.
-    if (this->panel_backlog_.size() < 8)
+  if (this->owner_ != Owner::PANEL && type != MSG_PONG) {
+    // Out of turn, e.g. a late answer to a grant the bridge gave up on. Hold requests (a button press is
+    // one) until the panel's turn; a stale ack or release would only confuse the ERV.
+    if (type != MSG_TOKEN && type != MSG_TOKEN_ACK && this->panel_backlog_.size() < 8)
       this->panel_backlog_.push_back(f);
     return;
   }
@@ -424,7 +456,10 @@ void BroanBridge::handle_controller_frame_(const Frame &in) {
       return;
     case MSG_TOKEN:
       // Controller is done. The panel gets its turn on the same grant; the ERV never sees the switch.
-      if (this->owner_ == Owner::CONTROLLER && online) {
+      // A silent panel is offered a turn now and then: it only talks when granted, so it could never come back.
+      if (this->owner_ == Owner::CONTROLLER && this->panel_address_ != 0 &&
+          (online || now - this->last_panel_probe_ms_ > PANEL_PROBE_INTERVAL_MS)) {
+        this->last_panel_probe_ms_ = now;
         this->hand_token_to_panel_();
         return;
       }

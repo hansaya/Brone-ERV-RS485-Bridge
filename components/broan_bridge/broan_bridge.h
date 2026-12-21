@@ -40,9 +40,13 @@ static const uint8_t MSG_PING = 0x02;
 static const uint8_t MSG_PONG = 0x03;
 static const uint8_t MSG_TOKEN = 0x04;
 static const uint8_t MSG_TOKEN_ACK = 0x05;
+static const uint8_t MSG_WRITE = 0x40;
 // A panel that does not answer a grant this fast missed it; this many misses in a row = gone.
-static const uint32_t PANEL_GRANT_ACK_MS = 60;
-static const uint8_t PANEL_MAX_MISSED_GRANTS = 3;
+// The VTTOUCHW touchscreen is slow to answer while it redraws; talking over its late ack garbles both.
+static const uint32_t PANEL_GRANT_ACK_MS = 250;
+static const uint8_t PANEL_MAX_MISSED_GRANTS = 10;
+// How often a panel that is considered gone is offered the token.
+static const uint32_t PANEL_PROBE_INTERVAL_MS = 2000;
 
 struct Frame {
   uint8_t target{0};
@@ -146,6 +150,8 @@ class BroanBridge : public Component {
   void send_(uart::UARTComponent *u, const Frame &f, const char *dir);
   void to_controller_(Frame f);
   void hand_token_to_panel_();
+  void release_token_();
+  void panel_missed_grant_(uint32_t now);
   bool panel_online_(uint32_t now) const;
   // No panel for panel_timeout since boot (or since it went quiet): the controller is the ERV's only client.
   bool standalone_(uint32_t now) const;
@@ -176,9 +182,11 @@ class BroanBridge : public Component {
   uint32_t panel_last_seen_ms_{0};
   bool panel_ever_seen_{false};
   bool drop_next_panel_ack_{false};
+  bool drop_next_erv_ack_{false};
   bool ping_to_controller_{false};
   bool panel_answered_grant_{true};
   uint8_t panel_missed_grants_{0};
+  uint32_t last_panel_probe_ms_{0};
   std::vector<Frame> panel_backlog_;
 
   uint32_t erv_frames_{0};
